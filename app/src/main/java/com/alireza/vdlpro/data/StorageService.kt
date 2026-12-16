@@ -23,6 +23,12 @@ class StorageService(context: Context) {
     fun getDefaultQuality(): String = prefs.getString("default_quality", "1080p") ?: "1080p"
     fun setDefaultQuality(q: String) = prefs.edit().putString("default_quality", q).apply()
 
+    fun getEngineVersion(): String = prefs.getString("engine_version", "v1.0.0 - Core") ?: "v1.0.0 - Core"
+    fun setEngineVersion(v: String) = prefs.edit().putString("engine_version", v).apply()
+
+    fun getEngineLastCheck(): String = prefs.getString("engine_last_check", "-") ?: "-"
+    fun setEngineLastCheck(t: String) = prefs.edit().putString("engine_last_check", t).apply()
+
     fun getHistory(): List<HistoryEntry> {
         val raw = prefs.getString("history_json", "[]") ?: "[]"
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()

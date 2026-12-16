@@ -23,7 +23,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -37,9 +36,11 @@ import com.alireza.vdlpro.ui.components.*
 import com.alireza.vdlpro.ui.theme.LocalSoftPalette
 import com.alireza.vdlpro.ui.theme.VdlProTheme
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -52,6 +53,8 @@ class MainActivity : ComponentActivity() {
             var language by remember { mutableStateOf(storage.getLanguage()) }
             var fontScale by remember { mutableStateOf(storage.getFontScale()) }
             var defaultQuality by remember { mutableStateOf(storage.getDefaultQuality()) }
+            var engineVersion by remember { mutableStateOf(storage.getEngineVersion()) }
+            var engineLastCheck by remember { mutableStateOf(storage.getEngineLastCheck()) }
             var history by remember { mutableStateOf(storage.getHistory()) }
 
             val strings = Localization.of(language)
@@ -69,6 +72,8 @@ class MainActivity : ComponentActivity() {
                         isDark = isDark,
                         fontScale = fontScale,
                         defaultQuality = defaultQuality,
+                        engineVersion = engineVersion,
+                        engineLastCheck = engineLastCheck,
                         history = history,
                         onToggleTheme = { dark ->
                             isDark = dark
@@ -86,6 +91,12 @@ class MainActivity : ComponentActivity() {
                         onChangeDefaultQuality = { q ->
                             defaultQuality = q
                             storage.setDefaultQuality(q)
+                        },
+                        onEngineUpdated = { newVer, checkTime ->
+                            engineVersion = newVer
+                            engineLastCheck = checkTime
+                            storage.setEngineVersion(newVer)
+                            storage.setEngineLastCheck(checkTime)
                         },
                         onAddHistory = { entry ->
                             val updated = listOf(entry) + history
@@ -108,6 +119,22 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun formatSpeed(bps: Long): String {
+    if (bps <= 0L) return "0 KB/s"
+    val kbps = bps / 1024.0
+    return if (kbps >= 1024.0) {
+        String.format(Locale.US, "%.2f MB/s", kbps / 1024.0)
+    } else {
+        String.format(Locale.US, "%.0f KB/s", kbps)
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 MB"
+    val mb = bytes / (1024.0 * 1024.0)
+    return String.format(Locale.US, "%.1f MB", mb)
+}
+
 @Composable
 private fun VdlProApp(
     strings: AppStrings,
@@ -115,11 +142,14 @@ private fun VdlProApp(
     isDark: Boolean,
     fontScale: Float,
     defaultQuality: String,
+    engineVersion: String,
+    engineLastCheck: String,
     history: List<HistoryEntry>,
     onToggleTheme: (Boolean) -> Unit,
     onChangeLanguage: (AppLanguage) -> Unit,
     onChangeFontScale: (Float) -> Unit,
     onChangeDefaultQuality: (String) -> Unit,
+    onEngineUpdated: (String, String) -> Unit,
     onAddHistory: (HistoryEntry) -> Unit,
     onDeleteHistory: (String) -> Unit,
     onClearHistory: () -> Unit
@@ -136,8 +166,97 @@ private fun VdlProApp(
     var selectedQuality by remember { mutableStateOf<VideoQualityOption?>(null) }
     var progressState by remember { mutableStateOf(DownloadProgressState()) }
 
+    val pauseFlag = remember { AtomicBoolean(false) }
+    val cancelFlag = remember { AtomicBoolean(false) }
+    val activePartFile = remember {
+        File(context.cacheDir, "vdl_active_download.part")
+    }
+
+    fun launchDownload(video: AnalyzedVideo, quality: VideoQualityOption, isResume: Boolean) {
+        pauseFlag.set(false)
+        cancelFlag.set(false)
+        if (!isResume && activePartFile.exists()) {
+            activePartFile.delete()
+        }
+        scope.launch {
+            progressState = progressState.copy(
+                isDownloading = true,
+                isPaused = false,
+                isError = false,
+                isSuccess = false,
+                statusMessage = ""
+            )
+            val res = VideoLinkService.downloadWithProgress(
+                context = context,
+                title = video.title,
+                option = quality,
+                partFile = activePartFile,
+                pauseFlag = pauseFlag,
+                cancelFlag = cancelFlag,
+                onProgress = { downloaded, total, speedBps ->
+                    val fraction = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                    val percent = (fraction * 100f).toInt()
+                    progressState = progressState.copy(
+                        isDownloading = true,
+                        isPaused = false,
+                        progressFraction = fraction,
+                        progressPercent = percent,
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        speedBytesPerSec = speedBps
+                    )
+                }
+            )
+            res.onSuccess { outcome ->
+                when {
+                    outcome.completed -> {
+                        val label = if (language == AppLanguage.FA) quality.labelFa else quality.labelEn
+                        val dateStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+                        onAddHistory(
+                            HistoryEntry(
+                                id = System.currentTimeMillis().toString(),
+                                title = video.title,
+                                sourceUrl = video.sourceUrl,
+                                qualityLabel = label,
+                                timestampText = dateStr,
+                                status = strings.statusDone
+                            )
+                        )
+                        progressState = DownloadProgressState(
+                            isSuccess = true,
+                            progressFraction = 1f,
+                            progressPercent = 100,
+                            statusMessage = strings.downloadCompletedMsg
+                        )
+                    }
+                    outcome.paused -> {
+                        progressState = progressState.copy(
+                            isDownloading = false,
+                            isPaused = true,
+                            speedBytesPerSec = 0L
+                        )
+                    }
+                    else -> {
+                        progressState = DownloadProgressState(
+                            statusMessage = strings.downloadCancelledMsg
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                progressState = progressState.copy(
+                    isDownloading = false,
+                    isPaused = false,
+                    isError = true,
+                    speedBytesPerSec = 0L,
+                    statusMessage = err.localizedMessage ?: strings.statusError
+                )
+            }
+        }
+    }
+
     val statusText = when {
         progressState.isAnalyzing -> strings.statusAnalyzing
+        progressState.isPaused -> strings.statusPaused
         progressState.isDownloading -> strings.statusDownloading
         progressState.isError -> strings.statusError
         progressState.isSuccess -> strings.statusDone
@@ -145,8 +264,8 @@ private fun VdlProApp(
     }
     val statusColor = when {
         progressState.isError -> palette.error
+        progressState.isPaused -> palette.warning
         progressState.isAnalyzing || progressState.isDownloading -> palette.warning
-        progressState.isSuccess -> palette.success
         else -> palette.success
     }
 
@@ -220,30 +339,21 @@ private fun VdlProApp(
                         onStartDownload = {
                             val video = analyzedVideo ?: return@DownloadWorkspace
                             val quality = selectedQuality ?: return@DownloadWorkspace
-                            runCatching {
-                                VideoLinkService.enqueueDownload(context, video.title, quality)
-                            }.onSuccess {
-                                val label = if (language == AppLanguage.FA) quality.labelFa else quality.labelEn
-                                val dateStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-                                onAddHistory(
-                                    HistoryEntry(
-                                        id = System.currentTimeMillis().toString(),
-                                        title = video.title,
-                                        sourceUrl = video.sourceUrl,
-                                        qualityLabel = label,
-                                        timestampText = dateStr,
-                                        status = strings.statusDone
-                                    )
-                                )
-                                progressState = DownloadProgressState(
-                                    isSuccess = true,
-                                    statusMessage = strings.downloadStartedMsg
-                                )
-                            }.onFailure { err ->
-                                progressState = DownloadProgressState(
-                                    isError = true,
-                                    statusMessage = err.localizedMessage ?: strings.statusError
-                                )
+                            launchDownload(video, quality, isResume = false)
+                        },
+                        onPauseDownload = {
+                            pauseFlag.set(true)
+                        },
+                        onResumeDownload = {
+                            val video = analyzedVideo ?: return@DownloadWorkspace
+                            val quality = selectedQuality ?: return@DownloadWorkspace
+                            launchDownload(video, quality, isResume = true)
+                        },
+                        onCancelDownload = {
+                            cancelFlag.set(true)
+                            if (progressState.isPaused) {
+                                activePartFile.delete()
+                                progressState = DownloadProgressState(statusMessage = strings.downloadCancelledMsg)
                             }
                         },
                         onOpenDownloads = {
@@ -266,10 +376,13 @@ private fun VdlProApp(
                         language = language,
                         fontScale = fontScale,
                         defaultQuality = defaultQuality,
+                        engineVersion = engineVersion,
+                        engineLastCheck = engineLastCheck,
                         onToggleTheme = onToggleTheme,
                         onChangeLanguage = onChangeLanguage,
                         onChangeFontScale = onChangeFontScale,
-                        onChangeDefaultQuality = onChangeDefaultQuality
+                        onChangeDefaultQuality = onChangeDefaultQuality,
+                        onEngineUpdated = onEngineUpdated
                     )
                 }
             }
@@ -296,6 +409,9 @@ private fun DownloadWorkspace(
     progressState: DownloadProgressState,
     onAnalyze: () -> Unit,
     onStartDownload: () -> Unit,
+    onPauseDownload: () -> Unit,
+    onResumeDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
     onOpenDownloads: () -> Unit
 ) {
     val palette = LocalSoftPalette.current
@@ -353,6 +469,7 @@ private fun DownloadWorkspace(
             ) {
                 SoftSecondaryButton(
                     text = strings.pasteBtn,
+                    enabled = !progressState.isDownloading,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         clipboard.getText()?.text?.let { onUrlChange(it) }
@@ -360,7 +477,7 @@ private fun DownloadWorkspace(
                 )
                 SoftSecondaryButton(
                     text = strings.clearBtn,
-                    enabled = urlInput.isNotEmpty(),
+                    enabled = urlInput.isNotEmpty() && !progressState.isDownloading,
                     modifier = Modifier.weight(1f),
                     onClick = { onUrlChange("") }
                 )
@@ -370,13 +487,13 @@ private fun DownloadWorkspace(
 
             SoftPrimaryButton(
                 text = if (progressState.isAnalyzing) strings.statusAnalyzing else strings.analyzeBtn,
-                enabled = urlInput.isNotBlank() && !progressState.isAnalyzing,
+                enabled = urlInput.isNotBlank() && !progressState.isAnalyzing && !progressState.isDownloading,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = onAnalyze
             )
         }
 
-        // Card 2: Quality & Download Actions
+        // Card 2: Quality & Download Controls + Progress Bar
         if (analyzedVideo != null) {
             SoftCard {
                 Text(
@@ -416,7 +533,9 @@ private fun DownloadWorkspace(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable { onSelectQuality(option) },
+                                .clickable(enabled = !progressState.isDownloading && !progressState.isPaused) {
+                                    onSelectQuality(option)
+                                },
                             shape = RoundedCornerShape(12.dp),
                             color = if (isSelected) palette.accentGold.copy(alpha = 0.16f) else palette.inputBg,
                             border = BorderStroke(
@@ -427,7 +546,7 @@ private fun DownloadWorkspace(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -447,23 +566,127 @@ private fun DownloadWorkspace(
                     }
                 }
 
+                // Download Progress Bar + Speed + Downloaded Size
+                if (progressState.isDownloading || progressState.isPaused || progressState.isSuccess) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.inputBg,
+                        border = BorderStroke(1.dp, palette.borderHairline)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "${progressState.progressPercent}%",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.accentGold
+                                )
+                                Text(
+                                    text = "${strings.speedLabel}: ${formatSpeed(progressState.speedBytesPerSec)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.textPrimary
+                                )
+                            }
+
+                            if (progressState.totalBytes > 0L || progressState.isSuccess) {
+                                LinearProgressIndicator(
+                                    progress = { progressState.progressFraction },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(8.dp)
+                                        .clip(RoundedCornerShape(50)),
+                                    color = palette.accentGold,
+                                    trackColor = palette.borderHairline
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(8.dp)
+                                        .clip(RoundedCornerShape(50)),
+                                    color = palette.accentGold,
+                                    trackColor = palette.borderHairline
+                                )
+                            }
+
+                            val sizeText = if (progressState.totalBytes > 0L) {
+                                "${formatBytes(progressState.downloadedBytes)} / ${formatBytes(progressState.totalBytes)}"
+                            } else {
+                                formatBytes(progressState.downloadedBytes)
+                            }
+                            Text(
+                                text = "${strings.downloadedLabel}: $sizeText",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textMuted
+                            )
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(16.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    SoftPrimaryButton(
-                        text = strings.downloadBtn,
-                        enabled = selectedQuality != null,
-                        modifier = Modifier.weight(1.4f),
-                        onClick = onStartDownload
-                    )
-                    SoftSecondaryButton(
-                        text = strings.openDownloadsBtn,
-                        modifier = Modifier.weight(1f),
-                        onClick = onOpenDownloads
-                    )
+                // Action Buttons: Download / Pause / Resume / Cancel / Downloads
+                when {
+                    progressState.isDownloading -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            SoftPrimaryButton(
+                                text = strings.pauseBtn,
+                                modifier = Modifier.weight(1f),
+                                onClick = onPauseDownload
+                            )
+                            SoftSecondaryButton(
+                                text = strings.cancelBtn,
+                                modifier = Modifier.weight(1f),
+                                onClick = onCancelDownload
+                            )
+                        }
+                    }
+                    progressState.isPaused -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            SoftPrimaryButton(
+                                text = strings.resumeBtn,
+                                modifier = Modifier.weight(1f),
+                                onClick = onResumeDownload
+                            )
+                            SoftSecondaryButton(
+                                text = strings.cancelBtn,
+                                modifier = Modifier.weight(1f),
+                                onClick = onCancelDownload
+                            )
+                        }
+                    }
+                    else -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            SoftPrimaryButton(
+                                text = strings.downloadBtn,
+                                enabled = selectedQuality != null,
+                                modifier = Modifier.weight(1.4f),
+                                onClick = onStartDownload
+                            )
+                            SoftSecondaryButton(
+                                text = strings.openDownloadsBtn,
+                                modifier = Modifier.weight(1f),
+                                onClick = onOpenDownloads
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -593,12 +816,18 @@ private fun SettingsTab(
     language: AppLanguage,
     fontScale: Float,
     defaultQuality: String,
+    engineVersion: String,
+    engineLastCheck: String,
     onToggleTheme: (Boolean) -> Unit,
     onChangeLanguage: (AppLanguage) -> Unit,
     onChangeFontScale: (Float) -> Unit,
-    onChangeDefaultQuality: (String) -> Unit
+    onChangeDefaultQuality: (String) -> Unit,
+    onEngineUpdated: (String, String) -> Unit
 ) {
     val palette = LocalSoftPalette.current
+    val scope = rememberCoroutineScope()
+    var isCheckingEngine by remember { mutableStateOf(false) }
+    var engineStatusMsg by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -615,7 +844,6 @@ private fun SettingsTab(
             )
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Theme Toggle
             Text(
                 text = strings.themeLabel,
                 style = MaterialTheme.typography.bodyMedium,
@@ -642,7 +870,6 @@ private fun SettingsTab(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Language Toggle
             Text(
                 text = strings.languageLabel,
                 style = MaterialTheme.typography.bodyMedium,
@@ -669,7 +896,6 @@ private fun SettingsTab(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Font Scale A- / A+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -703,7 +929,7 @@ private fun SettingsTab(
             }
         }
 
-        // Default Quality Preference
+        // Default Quality up to 8K
         SoftCard {
             Text(
                 text = strings.defaultQualityLabel,
@@ -715,15 +941,69 @@ private fun SettingsTab(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                listOf("1080p", "720p", "480p", "audio").forEach { q ->
-                    SegmentedOption(
-                        text = if (q == "audio") "MP3" else q,
-                        selected = defaultQuality == q,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onChangeDefaultQuality(q) }
-                    )
-                }
+                listOf("4320p" to "8K", "2160p" to "4K", "1080p" to "1080p", "720p" to "720p", "audio" to "MP3")
+                    .forEach { (id, label) ->
+                        SegmentedOption(
+                            text = label,
+                            selected = defaultQuality == id,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onChangeDefaultQuality(id) }
+                        )
+                    }
             }
+        }
+
+        // Video Download Engine Updater
+        SoftCard {
+            Text(
+                text = strings.engineCardTitle,
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.textPrimary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "${strings.engineVersionLabel}: $engineVersion",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "${strings.engineLastCheckLabel}: $engineLastCheck",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textMuted
+            )
+
+            if (engineStatusMsg.isNotBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = engineStatusMsg,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.accentGold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            SoftPrimaryButton(
+                text = if (isCheckingEngine) strings.checkingEngineMsg else strings.checkEngineUpdateBtn,
+                enabled = !isCheckingEngine,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    scope.launch {
+                        isCheckingEngine = true
+                        engineStatusMsg = ""
+                        val res = VideoLinkService.checkEngineUpdate(engineVersion)
+                        val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+                        res.onSuccess { info ->
+                            onEngineUpdated(info.latestVersion, nowStr)
+                            engineStatusMsg = if (info.updated) strings.engineUpdatedMsg else strings.engineUpToDateMsg
+                        }.onFailure { err ->
+                            onEngineUpdated(engineVersion, nowStr)
+                            engineStatusMsg = err.localizedMessage ?: strings.engineUpToDateMsg
+                        }
+                        isCheckingEngine = false
+                    }
+                }
+            )
         }
     }
 }
@@ -746,7 +1026,7 @@ private fun SegmentedOption(
                 RoundedCornerShape(12.dp)
             )
             .clickable(onClick = onClick)
-            .padding(vertical = 11.dp),
+            .padding(vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(

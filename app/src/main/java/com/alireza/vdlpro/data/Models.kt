@@ -39,7 +39,12 @@ data class HistoryEntry(
 data class DownloadProgressState(
     val isAnalyzing: Boolean = false,
     val isDownloading: Boolean = false,
+    val isPaused: Boolean = false,
+    val progressFraction: Float = 0f,
     val progressPercent: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val speedBytesPerSec: Long = 0L,
     val statusMessage: String = "",
     val isError: Boolean = false,
     val isSuccess: Boolean = false
