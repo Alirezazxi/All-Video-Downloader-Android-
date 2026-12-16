@@ -1,385 +1,230 @@
 package com.alireza.vdlpro.data
 
-import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
-import android.os.Build
 import android.os.Environment
-import android.provider.MediaStore
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.Locale
 import java.util.regex.Pattern
 
 object VideoLinkService {
 
-    suspend fun analyzeUrl(rawUrl: String): Result<AnalyzedVideo> = withContext(Dispatchers.IO) {
+    @Volatile
+    private var initialized = false
+
+    suspend fun ensureInitialized(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val trimmed = rawUrl.trim()
-            val parsed = URL(trimmed)
-            val host = parsed.host ?: "web"
-            val lower = trimmed.lowercase()
-
-            if (lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov") ||
-                lower.endsWith(".m4v") || lower.endsWith(".m4a") || lower.endsWith(".mp3")
-            ) {
-                val fileName = parsed.path.substringAfterLast('/').ifBlank { "Video" }
-                return@runCatching AnalyzedVideo(
-                    sourceUrl = trimmed,
-                    title = fileName,
-                    sourceHost = host,
-                    qualities = buildStandardQualities(trimmed)
-                )
-            }
-
-            val conn = (parsed.openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
-                )
-            }
-
-            val contentType = conn.contentType.orEmpty().lowercase()
-            if (contentType.startsWith("video/") || contentType.startsWith("audio/")) {
-                conn.disconnect()
-                val fileName = parsed.path.substringAfterLast('/').ifBlank { "Media_${System.currentTimeMillis()}" }
-                return@runCatching AnalyzedVideo(
-                    sourceUrl = trimmed,
-                    title = fileName,
-                    sourceHost = host,
-                    qualities = buildStandardQualities(trimmed)
-                )
-            }
-
-            val html = conn.inputStream.bufferedReader().use { it.readText().take(300_000) }
-            conn.disconnect()
-
-            val title = extractMeta(html, "og:title")
-                ?: extractHtmlTitle(html)
-                ?: "Video - $host"
-
-            val directUrls = extractVideoUrls(html)
-            val bestUrl = directUrls.firstOrNull() ?: trimmed
-
-            val qualities = if (directUrls.size > 1) {
-                val tierLabels = listOf("4320p", "2160p", "1440p", "1080p", "720p", "480p", "360p")
-                directUrls.take(7).mapIndexed { index, url ->
-                    val label = tierLabels.getOrElse(index) { "720p" }
-                    val tierName = when (label) {
-                        "4320p" -> "8K 4320p"
-                        "2160p" -> "4K 2160p"
-                        "1440p" -> "2K 1440p"
-                        else -> label
+            if (!initialized) {
+                synchronized(this) {
+                    if (!initialized) {
+                        YoutubeDL.getInstance().init(context.applicationContext)
+                        FFmpeg.getInstance().init(context.applicationContext)
+                        initialized = true
                     }
-                    VideoQualityOption(
-                        id = label,
-                        labelFa = "کیفیت - $tierName",
-                        labelEn = "Quality - $tierName",
-                        extension = if (url.contains(".webm")) "webm" else "mp4",
-                        downloadUrl = url
-                    )
-                } + VideoQualityOption(
-                    id = "audio",
-                    labelFa = "فقط صدا - MP3/M4A",
-                    labelEn = "Audio Only - MP3/M4A",
-                    extension = "m4a",
-                    downloadUrl = bestUrl
-                )
-            } else {
-                buildStandardQualities(bestUrl)
+                }
             }
+        }
+    }
+
+    suspend fun getInstalledYtDlpVersion(context: Context): String = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInitialized(context).getOrThrow()
+            val req = YoutubeDLRequest(emptyList()).apply {
+                addOption("--version")
+            }
+            val resp = YoutubeDL.getInstance().execute(req, null, null)
+            resp.out.trim().lineSequence().firstOrNull()?.ifBlank { null } ?: "yt-dlp"
+        }.getOrElse { "yt-dlp (bundled)" }
+    }
+
+    suspend fun analyzeUrl(context: Context, rawUrl: String): Result<AnalyzedVideo> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInitialized(context).getOrThrow()
+            val trimmed = rawUrl.trim()
+            val host = runCatching { URL(trimmed).host }.getOrNull() ?: "web"
+
+            val info = YoutubeDL.getInstance().getInfo(trimmed)
+            val title = info.title?.trim().takeUnless { it.isNullOrBlank() } ?: "Video - $host"
+            val formats = info.formats.orEmpty()
+
+            // Collect real available video heights from yt-dlp formats
+            val bestAudioSize = formats
+                .filter { it.vcodec == "none" && it.acodec != "none" }
+                .maxOfOrNull { it.fileSize.takeIf { s -> s > 0 } ?: it.fileSizeApproximate } ?: 0L
+
+            val heightMap = linkedMapOf<Int, Long>()
+            for (f in formats) {
+                val h = f.height
+                if (h > 0 && f.vcodec != "none") {
+                    val vSize = f.fileSize.takeIf { s -> s > 0 } ?: f.fileSizeApproximate
+                    val estTotal = if (vSize > 0) {
+                        if (f.acodec == "none" && bestAudioSize > 0) vSize + bestAudioSize else vSize
+                    } else 0L
+                    val prev = heightMap[h] ?: 0L
+                    if (estTotal > prev || !heightMap.containsKey(h)) {
+                        heightMap[h] = estTotal
+                    }
+                }
+            }
+
+            val sortedHeights = heightMap.keys.sortedDescending()
+            val qualityOptions = mutableListOf<VideoQualityOption>()
+
+            for (h in sortedHeights) {
+                val sizeBytes = heightMap[h] ?: 0L
+                val sizeStr = if (sizeBytes > 0L) {
+                    String.format(Locale.US, " • %.1f MB", sizeBytes / (1024.0 * 1024.0))
+                } else ""
+
+                val tierPrefix = when {
+                    h >= 4320 -> "8K "
+                    h >= 2160 -> "4K "
+                    h >= 1440 -> "2K "
+                    else -> ""
+                }
+                val label = "${tierPrefix}${h}p"
+                qualityOptions.add(
+                    VideoQualityOption(
+                        id = "${h}p",
+                        labelFa = "کیفیت - $label$sizeStr",
+                        labelEn = "Quality - $label$sizeStr",
+                        formatSelector = "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best",
+                        isAudioOnly = false,
+                        extension = "mp4",
+                        sizeHint = sizeStr
+                    )
+                )
+            }
+
+            if (qualityOptions.isEmpty()) {
+                qualityOptions.add(
+                    VideoQualityOption(
+                        id = "best",
+                        labelFa = "بهترین کیفیت موجود",
+                        labelEn = "Best Available Quality",
+                        formatSelector = "bestvideo+bestaudio/best",
+                        isAudioOnly = false,
+                        extension = "mp4"
+                    )
+                )
+            }
+
+            qualityOptions.add(
+                VideoQualityOption(
+                    id = "audio",
+                    labelFa = "فقط صدا - MP3",
+                    labelEn = "Audio Only - MP3",
+                    formatSelector = "bestaudio/best",
+                    isAudioOnly = true,
+                    extension = "mp3"
+                )
+            )
 
             AnalyzedVideo(
                 sourceUrl = trimmed,
-                title = title.trim(),
-                sourceHost = host,
-                qualities = qualities
+                title = title,
+                sourceHost = info.extractorKey ?: host,
+                qualities = qualityOptions
             )
         }
     }
 
-    private fun buildStandardQualities(url: String): List<VideoQualityOption> = listOf(
-        VideoQualityOption(
-            id = "4320p",
-            labelFa = "کیفیت فوق‌العاده - 8K 4320p",
-            labelEn = "Ultra HD - 8K 4320p",
-            extension = "mp4",
-            downloadUrl = url
-        ),
-        VideoQualityOption(
-            id = "2160p",
-            labelFa = "کیفیت بسیار بالا - 4K 2160p",
-            labelEn = "4K UHD - 2160p",
-            extension = "mp4",
-            downloadUrl = url
-        ),
-        VideoQualityOption(
-            id = "1440p",
-            labelFa = "کیفیت - 2K 1440p",
-            labelEn = "2K QHD - 1440p",
-            extension = "mp4",
-            downloadUrl = url
-        ),
-        VideoQualityOption(
-            id = "1080p",
-            labelFa = "کیفیت عالی - 1080p",
-            labelEn = "Full HD - 1080p",
-            extension = "mp4",
-            downloadUrl = url
-        ),
-        VideoQualityOption(
-            id = "720p",
-            labelFa = "کیفیت بالا - 720p",
-            labelEn = "HD - 720p",
-            extension = "mp4",
-            downloadUrl = url
-        ),
-        VideoQualityOption(
-            id = "480p",
-            labelFa = "کیفیت متوسط - 480p",
-            labelEn = "SD - 480p",
-            extension = "mp4",
-            downloadUrl = url
-        ),
-        VideoQualityOption(
-            id = "360p",
-            labelFa = "کیفیت کم‌حجم - 360p",
-            labelEn = "Data Saver - 360p",
-            extension = "mp4",
-            downloadUrl = url
-        ),
-        VideoQualityOption(
-            id = "audio",
-            labelFa = "فقط صدا - MP3/M4A",
-            labelEn = "Audio Only - MP3/M4A",
-            extension = "m4a",
-            downloadUrl = url
-        )
-    )
+    private val speedRegex = Pattern.compile("""at\s+([^\s]+/s)""")
+    private val etaRegex = Pattern.compile("""ETA\s+([^\s]+)""")
 
-    private fun extractMeta(html: String, property: String): String? {
-        val p = Pattern.compile(
-            """<meta[^>]+(?:property|name)=["']$property["'][^>]+content=["']([^"']+)["']""",
-            Pattern.CASE_INSENSITIVE
-        )
-        val m = p.matcher(html)
-        return if (m.find()) m.group(1) else null
+    fun parseSpeedFromLine(line: String): String {
+        val m = speedRegex.matcher(line)
+        return if (m.find()) m.group(1) ?: "" else ""
     }
 
-    private fun extractHtmlTitle(html: String): String? {
-        val p = Pattern.compile("""<title[^>]*>(.*?)</title>""", Pattern.CASE_INSENSITIVE or Pattern.DOTALL)
-        val m = p.matcher(html)
-        return if (m.find()) m.group(1)?.replace(Regex("\\s+"), " ") else null
+    fun parseEtaFromLine(line: String): String {
+        val m = etaRegex.matcher(line)
+        return if (m.find()) m.group(1) ?: "" else ""
     }
 
-    private fun extractVideoUrls(html: String): List<String> {
-        val found = linkedSetOf<String>()
-        val ogVideo = extractMeta(html, "og:video:secure_url")
-            ?: extractMeta(html, "og:video:url")
-            ?: extractMeta(html, "og:video")
-        if (!ogVideo.isNullOrBlank() && ogVideo.startsWith("http")) {
-            found.add(ogVideo)
-        }
-
-        val mp4Pattern = Pattern.compile(
-            """https?://[^\s"'<>\\]+\.(?:mp4|webm|m4a)(?:\?[^\s"'<>\\]*)?""",
-            Pattern.CASE_INSENSITIVE
+    fun getOutputDirectory(): File {
+        @Suppress("DEPRECATION")
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "All Video Downloader"
         )
-        val matcher = mp4Pattern.matcher(html)
-        while (matcher.find() && found.size < 8) {
-            matcher.group(0)?.let { found.add(it.replace("\\u0026", "&")) }
-        }
-        return found.toList()
+        if (!dir.exists()) dir.mkdirs()
+        return dir
     }
 
-    data class DownloadOutcome(
-        val completed: Boolean,
-        val paused: Boolean,
-        val fileName: String
-    )
-
-    suspend fun downloadWithProgress(
+    suspend fun startOrResumeDownload(
         context: Context,
-        title: String,
+        processId: String,
+        url: String,
         option: VideoQualityOption,
-        partFile: File,
-        pauseFlag: AtomicBoolean,
-        cancelFlag: AtomicBoolean,
-        onProgress: (downloaded: Long, total: Long, speedBps: Long) -> Unit
-    ): Result<DownloadOutcome> = withContext(Dispatchers.IO) {
+        onProgress: (percent: Int, speed: String, eta: String) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val safeTitle = title
-                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                .take(48)
-                .ifBlank { "VdlPro_Video" }
-            val finalFileName = "${safeTitle}_${option.id}.${option.extension}"
+            ensureInitialized(context).getOrThrow()
+            val outDir = getOutputDirectory()
 
-            val existingBytes = if (partFile.exists()) partFile.length() else 0L
-            val url = URL(option.downloadUrl)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 15_000
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
-                )
-                if (existingBytes > 0L) {
-                    setRequestProperty("Range", "bytes=$existingBytes-")
+            val request = YoutubeDLRequest(url).apply {
+                addOption("--continue")
+                addOption("--no-mtime")
+                addOption("-o", "${outDir.absolutePath}/%(title).60s_${option.id}.%(ext)s")
+                if (option.isAudioOnly) {
+                    addOption("-x")
+                    addOption("--audio-format", "mp3")
+                    addOption("--audio-quality", "0")
+                } else {
+                    addOption("-f", option.formatSelector)
+                    addOption("--merge-output-format", "mp4")
                 }
             }
 
-            val code = conn.responseCode
-            val supportsResume = (code == HttpURLConnection.HTTP_PARTIAL)
-            val startOffset = if (supportsResume) existingBytes else 0L
-            if (!supportsResume && partFile.exists()) {
-                partFile.delete()
-            }
-
-            val contentLen = conn.contentLengthLong
-            val totalBytes = if (contentLen > 0) startOffset + contentLen else -1L
-            var downloaded = startOffset
-
-            conn.inputStream.use { input ->
-                FileOutputStream(partFile, supportsResume).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    var lastReportTime = System.currentTimeMillis()
-                    var bytesSinceLastReport = 0L
-
-                    while (currentCoroutineContext().isActive) {
-                        if (cancelFlag.get()) {
-                            conn.disconnect()
-                            partFile.delete()
-                            return@runCatching DownloadOutcome(
-                                completed = false,
-                                paused = false,
-                                fileName = finalFileName
-                            )
-                        }
-                        if (pauseFlag.get()) {
-                            conn.disconnect()
-                            onProgress(downloaded, totalBytes, 0L)
-                            return@runCatching DownloadOutcome(
-                                completed = false,
-                                paused = true,
-                                fileName = finalFileName
-                            )
-                        }
-
-                        val read = input.read(buffer)
-                        if (read == -1) break
-
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        bytesSinceLastReport += read
-
-                        val now = System.currentTimeMillis()
-                        val elapsed = now - lastReportTime
-                        if (elapsed >= 350L) {
-                            val speedBps = (bytesSinceLastReport * 1000L) / elapsed.coerceAtLeast(1L)
-                            onProgress(downloaded, totalBytes, speedBps)
-                            lastReportTime = now
-                            bytesSinceLastReport = 0L
-                        }
-                    }
-                    output.flush()
+            YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+                val pct = progress.toInt().coerceIn(0, 100)
+                val speed = parseSpeedFromLine(line)
+                val eta = parseEtaFromLine(line).ifBlank {
+                    if (etaInSeconds > 0) "${etaInSeconds}s" else ""
                 }
+                onProgress(pct, speed, eta)
             }
-            conn.disconnect()
-            onProgress(downloaded, totalBytes.coerceAtLeast(downloaded), 0L)
 
-            exportToPublicDownloads(context, partFile, finalFileName, option.extension)
-            partFile.delete()
-
-            DownloadOutcome(
-                completed = true,
-                paused = false,
-                fileName = finalFileName
-            )
+            // Refresh media gallery/downloads index
+            val files = outDir.listFiles()?.map { it.absolutePath }?.toTypedArray()
+            if (!files.isNullOrEmpty()) {
+                MediaScannerConnection.scanFile(context, files, null, null)
+            }
         }
     }
 
-    private fun exportToPublicDownloads(
-        context: Context,
-        sourceFile: File,
-        fileName: String,
-        ext: String
-    ) {
-        val mime = when (ext.lowercase()) {
-            "m4a", "mp3" -> "audio/mp4"
-            "webm" -> "video/webm"
-            else -> "video/mp4"
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/V-dl Pro")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                resolver.openOutputStream(uri)?.use { out ->
-                    sourceFile.inputStream().use { inp -> inp.copyTo(out) }
-                }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "V-dl Pro"
-            )
-            if (!dir.exists()) dir.mkdirs()
-            val dest = File(dir, fileName)
-            sourceFile.copyTo(dest, overwrite = true)
-            MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
-        }
+    fun pauseOrCancelProcess(processId: String): Boolean {
+        return runCatching {
+            YoutubeDL.getInstance().destroyProcessById(processId)
+        }.getOrDefault(false)
     }
 
     data class EngineUpdateResult(
         val updated: Boolean,
-        val latestVersion: String
+        val statusText: String,
+        val version: String
     )
 
-    suspend fun checkEngineUpdate(currentVersion: String): Result<EngineUpdateResult> = withContext(Dispatchers.IO) {
+    suspend fun updateYtDlpEngine(context: Context): Result<EngineUpdateResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = URL("https://api.github.com/repos/Alirezazxi/All-Video-Downloader-Android-/releases/latest")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "V-dl-Pro-Android")
-            }
-            val code = conn.responseCode
-            if (code in 200..299) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                conn.disconnect()
-                val json = JSONObject(body)
-                val tag = json.optString("tag_name", "").ifBlank { currentVersion }
-                val latestLabel = "$tag - Core"
-                EngineUpdateResult(
-                    updated = latestLabel != currentVersion,
-                    latestVersion = latestLabel
-                )
-            } else {
-                conn.disconnect()
-                EngineUpdateResult(updated = false, latestVersion = currentVersion)
-            }
+            ensureInitialized(context).getOrThrow()
+            val status = YoutubeDL.getInstance().updateYoutubeDL(
+                context.applicationContext,
+                YoutubeDL.UpdateChannel._STABLE
+            )
+            val newVersion = getInstalledYtDlpVersion(context)
+            EngineUpdateResult(
+                updated = (status == YoutubeDL.UpdateStatus.DONE),
+                statusText = status?.name ?: "DONE",
+                version = newVersion
+            )
         }
     }
 }

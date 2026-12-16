@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "V-dl Pro"
+rootProject.name = "All Video Downloader"
 include(":app")

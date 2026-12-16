@@ -65,7 +65,7 @@ fun AboutUsDialog(
                         border = BorderStroke(1.dp, palette.borderHairline)
                     ) {
                         Text(
-                            text = "V-dl Pro",
+                            text = "All Video Downloader",
                             fontFamily = LatinSerifFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp,

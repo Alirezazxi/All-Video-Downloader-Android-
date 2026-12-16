@@ -1,1 +1,4 @@
-# ProGuard rules for V-dl Pro
+# ProGuard rules for All Video Downloader
+-keep class com.yausername.youtubedl_android.** { *; }
+-keep class com.yausername.ffmpeg.** { *; }
+-dontwarn com.yausername.**

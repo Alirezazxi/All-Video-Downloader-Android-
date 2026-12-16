@@ -87,11 +87,14 @@ fun SoftTopBar(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "V-dl Pro",
+                    text = "All Video Downloader",
                     fontFamily = LatinSerifFontFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 22.sp,
-                    color = palette.textPrimary
+                    fontSize = 18.sp,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    color = palette.textPrimary,
+                    modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp)
                 )
 
                 Row(

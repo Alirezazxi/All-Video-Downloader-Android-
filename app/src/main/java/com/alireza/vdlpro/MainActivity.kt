@@ -36,11 +36,9 @@ import com.alireza.vdlpro.ui.components.*
 import com.alireza.vdlpro.ui.theme.LocalSoftPalette
 import com.alireza.vdlpro.ui.theme.VdlProTheme
 import kotlinx.coroutines.launch
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,6 +54,12 @@ class MainActivity : ComponentActivity() {
             var engineVersion by remember { mutableStateOf(storage.getEngineVersion()) }
             var engineLastCheck by remember { mutableStateOf(storage.getEngineLastCheck()) }
             var history by remember { mutableStateOf(storage.getHistory()) }
+
+            LaunchedEffect(Unit) {
+                val ver = VideoLinkService.getInstalledYtDlpVersion(applicationContext)
+                engineVersion = "yt-dlp $ver + FFmpeg"
+                storage.setEngineVersion(engineVersion)
+            }
 
             val strings = Localization.of(language)
             val layoutDir = if (language == AppLanguage.FA) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -119,22 +123,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun formatSpeed(bps: Long): String {
-    if (bps <= 0L) return "0 KB/s"
-    val kbps = bps / 1024.0
-    return if (kbps >= 1024.0) {
-        String.format(Locale.US, "%.2f MB/s", kbps / 1024.0)
-    } else {
-        String.format(Locale.US, "%.0f KB/s", kbps)
-    }
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0L) return "0 MB"
-    val mb = bytes / (1024.0 * 1024.0)
-    return String.format(Locale.US, "%.1f MB", mb)
-}
-
 @Composable
 private fun VdlProApp(
     strings: AppStrings,
@@ -166,18 +154,16 @@ private fun VdlProApp(
     var selectedQuality by remember { mutableStateOf<VideoQualityOption?>(null) }
     var progressState by remember { mutableStateOf(DownloadProgressState()) }
 
-    val pauseFlag = remember { AtomicBoolean(false) }
-    val cancelFlag = remember { AtomicBoolean(false) }
-    val activePartFile = remember {
-        File(context.cacheDir, "vdl_active_download.part")
-    }
+    var activeProcessId by remember { mutableStateOf("vdl_main_task") }
+    var userPaused by remember { mutableStateOf(false) }
+    var userCancelled by remember { mutableStateOf(false) }
 
-    fun launchDownload(video: AnalyzedVideo, quality: VideoQualityOption, isResume: Boolean) {
-        pauseFlag.set(false)
-        cancelFlag.set(false)
-        if (!isResume && activePartFile.exists()) {
-            activePartFile.delete()
-        }
+    fun launchDownload(video: AnalyzedVideo, quality: VideoQualityOption) {
+        userPaused = false
+        userCancelled = false
+        val pid = "vdl_${System.currentTimeMillis()}"
+        activeProcessId = pid
+
         scope.launch {
             progressState = progressState.copy(
                 isDownloading = true,
@@ -186,70 +172,65 @@ private fun VdlProApp(
                 isSuccess = false,
                 statusMessage = ""
             )
-            val res = VideoLinkService.downloadWithProgress(
+            val res = VideoLinkService.startOrResumeDownload(
                 context = context,
-                title = video.title,
+                processId = pid,
+                url = video.sourceUrl,
                 option = quality,
-                partFile = activePartFile,
-                pauseFlag = pauseFlag,
-                cancelFlag = cancelFlag,
-                onProgress = { downloaded, total, speedBps ->
-                    val fraction = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-                    val percent = (fraction * 100f).toInt()
+                onProgress = { pct, speed, eta ->
                     progressState = progressState.copy(
                         isDownloading = true,
                         isPaused = false,
-                        progressFraction = fraction,
-                        progressPercent = percent,
-                        downloadedBytes = downloaded,
-                        totalBytes = total,
-                        speedBytesPerSec = speedBps
+                        progressFraction = (pct / 100f).coerceIn(0f, 1f),
+                        progressPercent = pct,
+                        speedText = speed,
+                        etaText = eta
                     )
                 }
             )
-            res.onSuccess { outcome ->
+            res.onSuccess {
+                val label = if (language == AppLanguage.FA) quality.labelFa else quality.labelEn
+                val dateStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+                onAddHistory(
+                    HistoryEntry(
+                        id = System.currentTimeMillis().toString(),
+                        title = video.title,
+                        sourceUrl = video.sourceUrl,
+                        qualityLabel = label,
+                        timestampText = dateStr,
+                        status = strings.statusDone
+                    )
+                )
+                progressState = DownloadProgressState(
+                    isSuccess = true,
+                    progressFraction = 1f,
+                    progressPercent = 100,
+                    statusMessage = strings.downloadCompletedMsg
+                )
+            }.onFailure { err ->
                 when {
-                    outcome.completed -> {
-                        val label = if (language == AppLanguage.FA) quality.labelFa else quality.labelEn
-                        val dateStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-                        onAddHistory(
-                            HistoryEntry(
-                                id = System.currentTimeMillis().toString(),
-                                title = video.title,
-                                sourceUrl = video.sourceUrl,
-                                qualityLabel = label,
-                                timestampText = dateStr,
-                                status = strings.statusDone
-                            )
-                        )
-                        progressState = DownloadProgressState(
-                            isSuccess = true,
-                            progressFraction = 1f,
-                            progressPercent = 100,
-                            statusMessage = strings.downloadCompletedMsg
-                        )
-                    }
-                    outcome.paused -> {
+                    userPaused -> {
                         progressState = progressState.copy(
                             isDownloading = false,
                             isPaused = true,
-                            speedBytesPerSec = 0L
+                            speedText = ""
                         )
                     }
-                    else -> {
+                    userCancelled -> {
                         progressState = DownloadProgressState(
                             statusMessage = strings.downloadCancelledMsg
                         )
                     }
+                    else -> {
+                        progressState = progressState.copy(
+                            isDownloading = false,
+                            isPaused = false,
+                            isError = true,
+                            speedText = "",
+                            statusMessage = err.localizedMessage ?: strings.statusError
+                        )
+                    }
                 }
-            }.onFailure { err ->
-                progressState = progressState.copy(
-                    isDownloading = false,
-                    isPaused = false,
-                    isError = true,
-                    speedBytesPerSec = 0L,
-                    statusMessage = err.localizedMessage ?: strings.statusError
-                )
             }
         }
     }
@@ -322,7 +303,7 @@ private fun VdlProApp(
                             }
                             scope.launch {
                                 progressState = DownloadProgressState(isAnalyzing = true)
-                                val result = VideoLinkService.analyzeUrl(trimmed)
+                                val result = VideoLinkService.analyzeUrl(context, trimmed)
                                 result.onSuccess { video ->
                                     analyzedVideo = video
                                     selectedQuality = video.qualities.firstOrNull { it.id == defaultQuality }
@@ -339,20 +320,21 @@ private fun VdlProApp(
                         onStartDownload = {
                             val video = analyzedVideo ?: return@DownloadWorkspace
                             val quality = selectedQuality ?: return@DownloadWorkspace
-                            launchDownload(video, quality, isResume = false)
+                            launchDownload(video, quality)
                         },
                         onPauseDownload = {
-                            pauseFlag.set(true)
+                            userPaused = true
+                            VideoLinkService.pauseOrCancelProcess(activeProcessId)
                         },
                         onResumeDownload = {
                             val video = analyzedVideo ?: return@DownloadWorkspace
                             val quality = selectedQuality ?: return@DownloadWorkspace
-                            launchDownload(video, quality, isResume = true)
+                            launchDownload(video, quality)
                         },
                         onCancelDownload = {
-                            cancelFlag.set(true)
+                            userCancelled = true
+                            VideoLinkService.pauseOrCancelProcess(activeProcessId)
                             if (progressState.isPaused) {
-                                activePartFile.delete()
                                 progressState = DownloadProgressState(statusMessage = strings.downloadCancelledMsg)
                             }
                         },
@@ -424,7 +406,6 @@ private fun DownloadWorkspace(
             .padding(horizontal = 16.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Card 1: URL Input
         SoftCard {
             Text(
                 text = strings.linkCardTitle,
@@ -493,7 +474,6 @@ private fun DownloadWorkspace(
             )
         }
 
-        // Card 2: Quality & Download Controls + Progress Bar
         if (analyzedVideo != null) {
             SoftCard {
                 Text(
@@ -566,7 +546,6 @@ private fun DownloadWorkspace(
                     }
                 }
 
-                // Download Progress Bar + Speed + Downloaded Size
                 if (progressState.isDownloading || progressState.isPaused || progressState.isSuccess) {
                     Spacer(modifier = Modifier.height(16.dp))
                     Surface(
@@ -589,51 +568,37 @@ private fun DownloadWorkspace(
                                     fontWeight = FontWeight.Bold,
                                     color = palette.accentGold
                                 )
+                                val speedDisplay = progressState.speedText.ifBlank { "--" }
                                 Text(
-                                    text = "${strings.speedLabel}: ${formatSpeed(progressState.speedBytesPerSec)}",
+                                    text = "${strings.speedLabel}: $speedDisplay",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = palette.textPrimary
                                 )
                             }
 
-                            if (progressState.totalBytes > 0L || progressState.isSuccess) {
-                                LinearProgressIndicator(
-                                    progress = { progressState.progressFraction },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(8.dp)
-                                        .clip(RoundedCornerShape(50)),
-                                    color = palette.accentGold,
-                                    trackColor = palette.borderHairline
-                                )
-                            } else {
-                                LinearProgressIndicator(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(8.dp)
-                                        .clip(RoundedCornerShape(50)),
-                                    color = palette.accentGold,
-                                    trackColor = palette.borderHairline
-                                )
-                            }
-
-                            val sizeText = if (progressState.totalBytes > 0L) {
-                                "${formatBytes(progressState.downloadedBytes)} / ${formatBytes(progressState.totalBytes)}"
-                            } else {
-                                formatBytes(progressState.downloadedBytes)
-                            }
-                            Text(
-                                text = "${strings.downloadedLabel}: $sizeText",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.textMuted
+                            LinearProgressIndicator(
+                                progress = { progressState.progressFraction },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(50)),
+                                color = palette.accentGold,
+                                trackColor = palette.borderHairline
                             )
+
+                            if (progressState.etaText.isNotBlank()) {
+                                Text(
+                                    text = "ETA: ${progressState.etaText}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.textMuted
+                                )
+                            }
                         }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // Action Buttons: Download / Pause / Resume / Cancel / Downloads
                 when {
                     progressState.isDownloading -> {
                         Row(
@@ -825,9 +790,13 @@ private fun SettingsTab(
     onEngineUpdated: (String, String) -> Unit
 ) {
     val palette = LocalSoftPalette.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var isCheckingEngine by remember { mutableStateOf(false) }
     var engineStatusMsg by remember { mutableStateOf("") }
+    var isUpdatingApp by remember { mutableStateOf(false) }
+    var appUpdateProgress by remember { mutableStateOf<Int?>(null) }
+    var appUpdateStatusMsg by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -929,7 +898,6 @@ private fun SettingsTab(
             }
         }
 
-        // Default Quality up to 8K
         SoftCard {
             Text(
                 text = strings.defaultQualityLabel,
@@ -953,7 +921,97 @@ private fun SettingsTab(
             }
         }
 
-        // Video Download Engine Updater
+        SoftCard {
+            Text(
+                text = strings.appUpdateCardTitle,
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.textPrimary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "${strings.appVersionLabel}: v${AppUpdateService.currentVersionName()}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = strings.appTrustedSourceLabel,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textMuted
+            )
+
+            appUpdateProgress?.let { pct ->
+                Spacer(modifier = Modifier.height(10.dp))
+                LinearProgressIndicator(
+                    progress = { (pct / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = palette.accentGold,
+                    trackColor = palette.inputBg
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "${strings.downloadingAppUpdateMsg}: $pct%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.textMuted
+                )
+            }
+
+            if (appUpdateStatusMsg.isNotBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = appUpdateStatusMsg,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.accentGold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            SoftPrimaryButton(
+                text = if (isUpdatingApp) {
+                    appUpdateProgress?.let { "${strings.downloadingAppUpdateMsg} ($it%)" } ?: strings.checkingAppUpdateMsg
+                } else {
+                    strings.appUpdateBtn
+                },
+                enabled = !isUpdatingApp,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    scope.launch {
+                        isUpdatingApp = true
+                        appUpdateProgress = null
+                        appUpdateStatusMsg = ""
+                        val checkRes = AppUpdateService.checkLatestRelease()
+                        checkRes.onSuccess { info ->
+                            if (!info.hasUpdate || info.apkDownloadUrl == null) {
+                                appUpdateStatusMsg = "${strings.appUpToDateMsg} (v${info.currentVersion})"
+                            } else {
+                                appUpdateProgress = 0
+                                val dlRes = AppUpdateService.downloadAndInstallUpdate(
+                                    context = context,
+                                    apkUrl = info.apkDownloadUrl,
+                                    onProgress = { pct -> appUpdateProgress = pct }
+                                )
+                                dlRes.onSuccess { outcome ->
+                                    appUpdateStatusMsg = when (outcome) {
+                                        AppInstallOutcome.INSTALLER_OPENED -> strings.appUpdateInstallerOpenedMsg
+                                        AppInstallOutcome.PERMISSION_REQUIRED -> strings.appUpdatePermissionMsg
+                                    }
+                                }.onFailure { err ->
+                                    appUpdateStatusMsg = err.localizedMessage ?: strings.statusError
+                                }
+                            }
+                        }.onFailure { err ->
+                            appUpdateStatusMsg = err.localizedMessage ?: strings.statusError
+                        }
+                        appUpdateProgress = null
+                        isUpdatingApp = false
+                    }
+                }
+            )
+        }
+
         SoftCard {
             Text(
                 text = strings.engineCardTitle,
@@ -991,14 +1049,14 @@ private fun SettingsTab(
                     scope.launch {
                         isCheckingEngine = true
                         engineStatusMsg = ""
-                        val res = VideoLinkService.checkEngineUpdate(engineVersion)
+                        val res = VideoLinkService.updateYtDlpEngine(context)
                         val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
                         res.onSuccess { info ->
-                            onEngineUpdated(info.latestVersion, nowStr)
+                            onEngineUpdated("yt-dlp ${info.version} + FFmpeg", nowStr)
                             engineStatusMsg = if (info.updated) strings.engineUpdatedMsg else strings.engineUpToDateMsg
                         }.onFailure { err ->
                             onEngineUpdated(engineVersion, nowStr)
-                            engineStatusMsg = err.localizedMessage ?: strings.engineUpToDateMsg
+                            engineStatusMsg = err.localizedMessage ?: strings.statusError
                         }
                         isCheckingEngine = false
                     }

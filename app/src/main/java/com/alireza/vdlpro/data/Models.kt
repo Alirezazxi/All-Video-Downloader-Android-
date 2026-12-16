@@ -15,8 +15,9 @@ data class VideoQualityOption(
     val id: String,
     val labelFa: String,
     val labelEn: String,
-    val extension: String,
-    val downloadUrl: String,
+    val formatSelector: String,
+    val isAudioOnly: Boolean = false,
+    val extension: String = "mp4",
     val sizeHint: String = ""
 )
 
@@ -42,9 +43,8 @@ data class DownloadProgressState(
     val isPaused: Boolean = false,
     val progressFraction: Float = 0f,
     val progressPercent: Int = 0,
-    val downloadedBytes: Long = 0L,
-    val totalBytes: Long = -1L,
-    val speedBytesPerSec: Long = 0L,
+    val speedText: String = "",
+    val etaText: String = "",
     val statusMessage: String = "",
     val isError: Boolean = false,
     val isSuccess: Boolean = false
